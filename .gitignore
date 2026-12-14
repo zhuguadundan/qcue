@@ -1,0 +1,18 @@
+# Local-only runtime data and credentials
+private/
+.env*
+*.local.*
+*.log
+*.bak
+*.service
+*.conf
+*.patch.yml
+.credentials*
+*.jsonl*
+*.zstd
+*.zip
+*.key
+*.pem
+.DS_Store
+node_modules/
+coverage/

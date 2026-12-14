@@ -1,0 +1,9 @@
+{
+  "profile": "web",
+  "role": "main",
+  "appId": "REPLACE_APP_ID_A",
+  "groupId": "REPLACE_GROUP_ID_AS_SEEN_BY_A",
+  "peerId": "REPLACE_B_ID_AS_SEEN_BY_A",
+  "peerName": "副助手",
+  "selfIds": []
+}

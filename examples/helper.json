@@ -1,0 +1,9 @@
+{
+  "profile": "helper",
+  "role": "helper",
+  "appId": "REPLACE_APP_ID_B",
+  "groupId": "REPLACE_GROUP_ID_AS_SEEN_BY_B",
+  "peerId": "REPLACE_A_ID_AS_SEEN_BY_B",
+  "peerName": "主助手",
+  "selfIds": []
+}
