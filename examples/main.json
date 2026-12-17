@@ -5,5 +5,17 @@
   "groupId": "REPLACE_GROUP_ID_AS_SEEN_BY_A",
   "peerId": "REPLACE_B_ID_AS_SEEN_BY_A",
   "peerName": "副助手",
-  "selfIds": []
+  "selfIds": [],
+  "history": { "messages": 32, "chars": 12000, "hours": 24 },
+  "handoff": {
+    "enabled": false,
+    "dir": "/REPLACE_WITH_AN_ABSOLUTE_PRIVATE_PATH/qcue-files",
+    "shareSent": false,
+    "shareReceived": false,
+    "partnerAppId": "REPLACE_PARTNER_APP_ID",
+    "partnerGroupId": "REPLACE_GROUP_AS_SEEN_BY_PARTNER",
+    "maxMB": 32,
+    "quotaMB": 256,
+    "days": 7
+  }
 }

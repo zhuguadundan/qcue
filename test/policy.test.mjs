@@ -68,7 +68,7 @@ test("旁听、过期、仅注入一次、保留真实引用、无重复唤醒",
     );
   }
   await run("1", "old", true);
-  t += 901000;
+  t += 86401000;
   await run("2", "example", true);
   assert.equal(calls.length, 0);
   await run("3", "你怎么看");

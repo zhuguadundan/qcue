@@ -4,6 +4,8 @@ import { createRequire } from "node:module";
 import { dirname, join, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { guard } from "./guard.mjs";
+import { openHandoff } from "./handoff.mjs";
+import { homedir } from "node:os";
 
 // Resolve the SDK from the plugin, not a second copy installed in this repository.
 function pkg(from, id) {
@@ -79,34 +81,128 @@ if (
 const { use, start } = proto;
 const limited = plugin.version !== "0.5.6" || sdk.version !== "1.1.0";
 const attached = new WeakMap();
+const dataRoot = process.env.QQBOT_DATA_DIR || join(homedir(), ".dsh-qqbot");
+const roots = [join(dataRoot, "workspace"), join(dataRoot, "media")];
+const prefs = join(dataRoot, "model-prefs.json");
+function session() {
+  try {
+    return (
+      JSON.parse(readFileSync(prefs, "utf8")).sessionIds?.[
+        "qqbot:" + cfg.appId + ":group:" + cfg.groupId
+      ] ?? ""
+    );
+  } catch (err) {
+    if (err.code === "ENOENT") return "";
+    throw Error("QCue: failed to check session mapping");
+  }
+}
+// The official access closure reads current access on every call. Reuse it only for
+// observations, which must stop before SDK commands/pairing and native history.
 proto.use = function (...chain) {
   if (String(this.appId) === cfg.appId && !attached.has(this)) {
-    const instance = guard(cfg, limited);
-    attached.set(this, instance);
-    use.call(this, instance.enter);
+    const holder = { generation: 0, sendMedia: this.sendMedia };
+    attached.set(this, holder);
+    use.call(this, (ctx, next) =>
+      holder.instance
+        ? holder.instance.enter(ctx, next)
+        : ctx.stop("qcue:starting"),
+    );
   }
   return use.apply(this, chain);
 };
 proto.start = async function (...args) {
   if (String(this.appId) !== cfg.appId)
-    throw new Error("QCue: AppID mismatch; check private config");
-  const instance = attached.get(this);
-  if (!instance) throw new Error("QCue: official middleware not registered");
-  if (!instance.started) {
-    use.call(this, instance.deliver);
-    this.on("ready", (data) => {
-      const id = data?.user?.id;
-      if (id && id !== cfg.peerId && !cfg.selfIds.includes(id))
-        cfg.selfIds.push(id);
+    throw Error("QCue: AppID mismatch; check private config");
+  const holder = attached.get(this);
+  if (!holder) throw Error("QCue: official middleware not registered");
+  if (holder.started) throw Error("QCue: already started");
+  holder.started = true;
+  const turn = ++holder.generation;
+  let files;
+  try {
+    const chain = this.getMiddlewares?.() ?? [];
+    const checks = chain.filter((fn) => {
+      const s = String(fn);
+      return (
+        s.includes("accessPolicy(") &&
+        s.includes("currentAccess(") &&
+        s.includes("groupMode")
+      );
     });
-    instance.started = true;
+    const restricted = limited || checks.length !== 1;
+    const permitted = async () => {
+      if (restricted || turn !== holder.generation) return false;
+      let ok = false;
+      const ctx = {
+        message: { kind: "group", groupOpenid: cfg.groupId },
+        state: {},
+        log: {},
+        stop() {
+          ok = false;
+        },
+      };
+      try {
+        await checks[0](ctx, async () => {
+          ok = true;
+        });
+      } catch {
+        return false;
+      }
+      return ok;
+    };
+    if (!holder.mounted) {
+      use.call(this, (ctx, next) =>
+        holder.instance
+          ? holder.instance.deliver(ctx, next)
+          : ctx.stop("qcue:inactive"),
+      );
+      const stop = this.stop;
+      this.stop = function (...args) {
+        holder.generation++;
+        holder.started = false;
+        holder.instance?.close();
+        holder.instance = undefined;
+        this.sendMedia = holder.sendMedia;
+        return stop.apply(this, args);
+      };
+      this.on("ready", (data) => {
+        const id = data?.user?.id;
+        if (id && id !== cfg.peerId && !cfg.selfIds.includes(id))
+          cfg.selfIds.push(id);
+      });
+      holder.mounted = true;
+    }
+    if (!restricted)
+      files = await openHandoff(cfg, { roots, permitted, session });
+    if (turn !== holder.generation) {
+      files?.close();
+      return;
+    }
+    holder.instance = guard(
+      cfg,
+      restricted,
+      Date.now,
+      files,
+      checks[0],
+      session,
+    );
+    files?.wrapSend(this);
     console.info(
       "[qcue] attached",
       cfg.role,
       plugin.version,
       sdk.version,
-      limited ? "mention-only" : "normal",
+      restricted ? "mention-only" : "normal",
+      files ? "files:on" : "files:off",
     );
+    return await start.apply(this, args);
+  } catch (error) {
+    files?.close();
+    if (turn === holder.generation) {
+      holder.instance = undefined;
+      holder.started = false;
+      this.sendMedia = holder.sendMedia;
+    }
+    throw error;
   }
-  return start.apply(this, args);
 };
