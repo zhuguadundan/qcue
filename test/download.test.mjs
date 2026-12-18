@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import dns from "node:dns";
 import https from "node:https";
-import { EventEmitter } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import { isIP } from "node:net";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
@@ -92,6 +92,26 @@ for (const host of [
     assert.equal(request.mock.calls[0].arguments[0].hostname, publicIP);
   });
 }
+
+test("细碎分块按字节合并，跨块写入和末块截取不改变内容", async (t) => {
+  const data = Buffer.alloc(160 * 1024 + 5);
+  for (let i = 0; i < data.length; i++) data[i] = i % 251;
+  offline(t, {
+    headers: { "transfer-encoding": "Chunked", "content-encoding": "Identity" },
+    body(res) {
+      for (let i = 0; i < 8192; i++) res.write(data.subarray(i, i + 1));
+      res.end(data.subarray(8192));
+    },
+  });
+  const concat = t.mock.method(Buffer, "concat");
+  const result = await downloadQQ(url, { maxBytes: data.length + 100 });
+  assert.deepEqual(result, data);
+  // Don't retain thousands of tiny HTTP chunks until the final copy.
+  for (const call of concat.mock.calls) {
+    const [parts] = call.arguments;
+    assert.ok(parts.length < 100);
+  }
+});
 
 test("普通文本、错误协议、仿冒域、用户信息、IP 和端口均不解析", async (t) => {
   const { lookup, request } = offline(t);
@@ -205,6 +225,16 @@ for (const [title, fixture, reason] of [
   ["拒绝同域重定向", { status: 302, headers: { location: url } }, /status/],
   ["拒绝错误状态", { status: 403 }, /status/],
   [
+    "不把未解码的压缩正文作为原文件",
+    { headers: { "content-encoding": "gzip" } },
+    /encoding/,
+  ],
+  [
+    "分块传输中仍拒绝额外的传输编码",
+    { headers: { "transfer-encoding": "gzip, chunked" } },
+    /encoding/,
+  ],
+  [
     "长度超限，不等正文",
     { headers: { "content-length": "5" }, body() {} },
     /length/,
@@ -282,6 +312,43 @@ test("DNS 阶段超时，迟到的结果不能启动请求", async (t) => {
   );
   reply(null, [{ address: publicIP, family: 4 }]);
   assert.equal(request.mock.callCount(), 0);
+});
+
+test("DNS 阶段取消，移除监听且忽略迟到的解析结果", async (t) => {
+  const { lookup, request } = offline(t);
+  const controller = new AbortController();
+  let reply;
+  lookup.mock.mockImplementation((_name, _opts, cb) => {
+    reply = cb;
+  });
+  const pending = downloadQQ(url, { ...options, signal: controller.signal });
+  controller.abort(new Error(url));
+  await assert.rejects(pending, (error) => {
+    assert.match(error.message, /aborted/);
+    return safeError(error);
+  });
+  reply(null, [{ address: publicIP, family: 4 }]);
+  assert.equal(request.mock.callCount(), 0);
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+});
+
+test("等待响应头时取消，断开请求并销毁迟到的响应", async (t) => {
+  const { request, req, res } = offline(t);
+  const controller = new AbortController();
+  request.mock.mockImplementationOnce(() => {
+    req.end = () => controller.abort(url);
+    return req;
+  });
+  await assert.rejects(
+    downloadQQ(url, { ...options, signal: controller.signal }),
+    /aborted/,
+  );
+  assert.ok(req.destroyed);
+  const receive = request.mock.calls[0].arguments[1];
+  receive(res);
+  assert.ok(res.destroyed);
+  res.emit("error", new Error(url));
+  req.emit("error", new Error(url));
 });
 
 test("连续有数据也受总超时限制", async (t) => {

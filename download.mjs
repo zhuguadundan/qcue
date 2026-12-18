@@ -119,6 +119,15 @@ export async function downloadQQ(
       if (expired()) return res.destroy();
       response = res;
       if (res.statusCode !== 200) return fail("unexpected status");
+      // Node removes chunk framing, but does not decode compressed payloads.
+      const encoding = res.headers["content-encoding"];
+      const transfer = res.headers["transfer-encoding"];
+      if (
+        (encoding !== undefined && !/^identity$/i.test(encoding)) ||
+        (transfer !== undefined && !/^chunked$/i.test(transfer))
+      ) {
+        return fail("unsupported encoding");
+      }
       const length = res.headers["content-length"];
       if (
         length !== undefined &&
@@ -126,13 +135,27 @@ export async function downloadQQ(
       ) {
         return fail("invalid or excessive length");
       }
-      const chunks = [];
+      // Tiny HTTP chunks can otherwise retain millions of Buffer views and
+      // their backing stores. Allocate in bounded blocks as bytes arrive.
+      const blocks = [];
+      let block;
+      let used = 0;
       let size = 0;
       res.on("data", (chunk) => {
         if (expired()) return;
         if (chunk.length > maxBytes - size) return fail("too large");
-        size += chunk.length;
-        chunks.push(chunk);
+        let offset = 0;
+        while (offset < chunk.length) {
+          if (!block || used === block.length) {
+            block = Buffer.alloc(Math.min(64 * 1024, maxBytes - size));
+            blocks.push(block);
+            used = 0;
+          }
+          const copied = chunk.copy(block, used, offset);
+          offset += copied;
+          used += copied;
+          size += copied;
+        }
       });
       res.once("close", () => fail("incomplete"));
       res.once("end", () => {
@@ -144,7 +167,7 @@ export async function downloadQQ(
           return fail("incomplete");
         }
         try {
-          const result = Buffer.concat(chunks, size);
+          const result = Buffer.concat(blocks, size);
           if (expired()) return;
           finish();
           resolve(result);

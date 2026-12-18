@@ -1,6 +1,6 @@
 {
   "name": "qcue",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "让同一 QQ 群里的两个 DSH 助手互相听见，不互相唤醒。",
   "type": "module",

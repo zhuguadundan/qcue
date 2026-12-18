@@ -140,6 +140,35 @@ test("源机器人发到指定群成功后才共享实际上传的字节；私�
   assert.equal(await ask(other, { groupId: "third" }), "");
 });
 
+test("空回执、错误文本和归档故障不发布文件，也不改变官方发送结果", async (t) => {
+  const { a, b, open, roots, ask } = await fixture(t);
+  const A = await open(),
+    B = await open(b);
+  const localPath = join(roots[0], "reply.csv");
+  await fs.writeFile(localPath, "reply");
+  const target = { scope: "group", targetId: a.groupId };
+  let receipt,
+    calls = 0;
+  const bot = {
+    async sendMedia() {
+      calls++;
+      return receipt;
+    },
+  };
+  A.wrapSend(bot);
+  for (const message of ["upload failed", {}, { id: " " }]) {
+    receipt = { message };
+    assert.equal(await bot.sendMedia({ target, localPath }), receipt);
+  }
+  assert.equal(await ask(B), "");
+  receipt = { message: { id: "sent" } };
+  const warn = t.mock.method(console, "warn", () => {});
+  await fs.rm(a.handoff.dir, { recursive: true });
+  assert.equal(await bot.sendMedia({ target, localPath }), receipt);
+  assert.equal(warn.mock.callCount(), 1);
+  assert.equal(calls, 4);
+});
+
 test("共享直接收到的附件需单独开启；不读取引用或聊天中给的路径", async (t) => {
   const { a, b, open, ask, file, message } = await fixture(t, {
     shareReceived: true,
@@ -329,6 +358,28 @@ test("下载中撤权，不生成可见文件；重启后识别已切换的群�
   id = "session-b";
   h = await openHandoff(a, opts);
   assert.equal(paths(await ask(h, a)).length, 0);
+});
+
+test("迟到的旧附件和发布失败的新版都不能挤掉已保存的新文件", async (t) => {
+  const { a, open, file, ask, now, advance } = await fixture(t, { quotaMB: 1 });
+  const h = await open(a, async () => Buffer.alloc(700000));
+  h.observe(file(a, "current.csv"));
+  const [current] = paths(await ask(h, a));
+  assert.ok(current);
+  h.observe(
+    file(a, "late.csv", "late", {
+      timestamp: new Date(now() - 60000).toISOString(),
+    }),
+  );
+  assert.deepEqual(paths(await ask(h, a)), [current]);
+  advance(1000);
+  t.mock.method(fs, "rename", async () => {
+    throw Error("publish failed");
+  });
+  h.observe(file(a, "failed.csv"));
+  const text = await ask(h, a);
+  assert.match(text, /未能获取.*failed.csv/);
+  assert.deepEqual(paths(text), [current]);
 });
 
 test("双端并发写入后额度仍有效且不残留半成品", async (t) => {

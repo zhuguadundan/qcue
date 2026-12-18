@@ -25,7 +25,7 @@ const cfg = {
   groupId: "DEMO_ROOM",
   peerId: "DEMO_PEER",
   peerName: role === "helper" ? "主助手" : "副助手",
-  selfIds: [],
+  selfIds: ["SELF_OPENID"],
 };
 const dsh = process.env.DSH_ENTRY
   ? (await import("node:url")).pathToFileURL(process.env.DSH_ENTRY).href
@@ -44,7 +44,28 @@ registerHooks({
 const { QQBot, runMiddlewareChain } = await import(
   root + "qqbot-nodejs/dist/index.js"
 );
-QQBot.prototype.start = async function () {};
+// Let the real SDK own start/stop and cancellation. Only the transport is fake.
+let started, ended, run;
+const transport = {
+  start() {
+    started.resolve();
+    return ended.promise;
+  },
+  stop() {
+    ended.resolve();
+  },
+};
+async function startOffline(signal) {
+  started = Promise.withResolvers();
+  ended = Promise.withResolvers();
+  run = bot.start(signal);
+  await Promise.race([
+    started.promise,
+    run.then(() => {
+      throw Error("SDK did not start");
+    }),
+  ]);
+}
 process.env.QCUE_PROFILE = prof;
 // Use a disposable fake profile config, never the reader's QQ credentials.
 const temp = fs.mkdtempSync(
@@ -63,6 +84,8 @@ if (process.env.TEST_FILES === "1") {
   };
 }
 {
+  if (process.env.TEST_NO_VAULT === "1")
+    cfg.handoff = { enabled: true, dir: "REPLACE_UNSET" };
   fs.mkdirSync(temp + "/private");
   fs.writeFileSync(temp + "/private/" + prof + ".json", JSON.stringify(cfg));
   for (const f of ["preload.mjs", "guard.mjs", "download.mjs", "handoff.mjs"])
@@ -87,26 +110,39 @@ const config = ConfigSchema({
   appId: cfg.appId,
   appSecret: "dummy",
   historyLimit: helper ? 8 : 10,
-  requireMention: helper,
+  requireMention: helper || process.env.TEST_STRICT === "1",
   messageHandlingMode: process.env.TEST_MODE ?? "interrupt",
 });
-const bot = new QQBot({ appId: cfg.appId, appSecret: "dummy", logger });
-const calls = [];
+const bot = new QQBot({
+  appId: cfg.appId,
+  appSecret: "dummy",
+  logger,
+  transport,
+});
+const originalSend = bot.sendMedia;
+const calls = [],
+  steered = [];
+let running = false;
 let access = config.access;
 const manager = {
   accountAccess: { isActivePairCode: () => false, currentAccess: () => access },
   getOrCreate: async () => ({
     agent: {
-      status: "idle",
+      status: running ? "running" : "idle",
+      steer: (m) => {
+        steered.push(m.id);
+        calls.push(m.content[0].text);
+      },
       followup: (m) => calls.push(m.content[0].text),
       whenIdle: async () => {},
     },
   }),
 };
 setupMiddlewares(bot, config, manager, logger);
-await bot.start();
+const controller = new AbortController();
+await startOffline(controller.signal);
 const send = async (content, other = {}) => {
-  const messageId = crypto.randomUUID(),
+  const messageId = other.messageId ?? crypto.randomUUID(),
     replyTarget = { scope: "group", targetId: cfg.groupId, msgId: messageId };
   const message = {
     kind: "group",
@@ -147,6 +183,74 @@ const send = async (content, other = {}) => {
   return calls.length === prev ? null : calls.at(-1);
 };
 const self = { rawEventType: "GROUP_AT_MESSAGE_CREATE" };
+if (process.env.TEST_NO_VAULT === "1") {
+  assert.equal(bot.sendMedia, originalSend);
+  assert.equal(await send("背景保留", { senderId: cfg.peerId }), null);
+  assert((await send("继续", self)).includes("背景保留"));
+  bot.stop();
+  await run;
+  console.log("PASS text-only after vault failure");
+  process.exit(0);
+}
+if (process.env.TEST_STRICT === "1") {
+  const id = { messageId: "plain-before-at" };
+  assert.equal(await send("deferred request", id), null);
+  const result = await send("deferred request", { ...id, ...self });
+  assert.equal(result.split("deferred request").length, 2);
+  assert.equal(await send("deferred request", { ...id, ...self }), null);
+  bot.stop();
+  await run;
+  console.log("PASS explicit-only upgrade before SDK dedup");
+  process.exit(0);
+}
+const size = bot.getMiddlewares().length;
+// Route non-target traffic exactly as the plugin would, without QCue context.
+assert.equal(await send("background sentinel", { senderId: cfg.peerId }), null);
+const outside = await send("other room", { ...self, groupOpenid: "elsewhere" });
+assert(
+  outside.includes("other room") && !outside.includes("background sentinel"),
+);
+assert((await send("target", self)).includes("background sentinel"));
+controller.abort();
+await run;
+assert.equal(
+  bot.sendMedia,
+  originalSend,
+  "external abort leaked the file wrapper",
+);
+await startOffline();
+const firstRun = run;
+bot.stop();
+await startOffline();
+await firstRun;
+assert.equal(bot.getMiddlewares().length, size);
+// A context admitted under the previous guard must not bypass the new one.
+const chain = bot.getMiddlewares();
+const stale = {
+  message: {
+    ...self,
+    kind: "group",
+    groupOpenid: cfg.groupId,
+    senderId: "member",
+    content: "stale",
+  },
+  state: {},
+  stop(r) {
+    this.stopped = true;
+    this.stopReason = r;
+  },
+};
+let passed = false;
+await chain[0](stale, async () => {
+  const old = run;
+  bot.stop();
+  await old;
+  await startOffline();
+  await chain.at(-1)(stale, async () => {
+    passed = true;
+  });
+});
+assert(!passed, "old SDK input reached the next run");
 access = { ...config.access, groupMode: "disabled" };
 assert.equal(
   await send("blocked-when-disabled", { senderId: cfg.peerId }),
@@ -195,6 +299,74 @@ assert.equal(
   null,
 );
 assert.equal(Boolean(await send("normal")), !helper);
+// Start from the actual SDK event dispatcher instead of only crafting middleware objects.
+const { dispatchEvent } = await import(
+  root + "qqbot-nodejs/dist/protocol/gateway/event-dispatcher.js"
+);
+const gateway = (content, mentions, bot = false) => {
+  const event = dispatchEvent("GROUP_MESSAGE_CREATE", {
+    id: crypto.randomUUID(),
+    group_openid: cfg.groupId,
+    author: { member_openid: bot ? cfg.peerId : "member", bot },
+    timestamp: new Date().toISOString(),
+    content,
+    mentions,
+  });
+  assert.equal(event.action, "message");
+  return send(content, event.msg);
+};
+const mine = { scope: "single", member_openid: "SELF_OPENID", bot: true };
+assert.equal(await gateway("机器人提示 <@SELF_OPENID>", [mine], true), null);
+assert.equal(
+  await gateway("明确拒绝 <@SELF_OPENID>", [{ ...mine, is_you: false }]),
+  null,
+);
+assert.equal(
+  await gateway("仅点名他人", [{ id: "other", is_you: false }]),
+  null,
+);
+assert.equal(await gateway("全体成员", [{ scope: "all", is_you: true }]), null);
+assert.equal(await gateway("整理成文档＠副助手", []), null);
+const direct = await gateway("整理文档 <@SELF_OPENID>", [mine]);
+assert(direct.includes("(@you)") && direct.includes("机器人提示"));
+assert.equal(mine.is_you, undefined, "SDK raw event was modified");
+if (config.messageHandlingMode === "interrupt") {
+  running = true;
+  assert.equal(await gateway("不抢答", [{ id: "other" }]), null);
+  const response = await gateway("<@SELF_OPENID> 补充任务", [
+    { ...mine, is_you: true },
+  ]);
+  assert(response.includes("补充任务") && response.includes("不抢答"));
+  assert.equal(steered.length, 1);
+  running = false;
+}
+access = { ...config.access, groupMode: "disabled" };
+assert.equal(await gateway("拒绝的请求", [mine]), null);
+access = config.access;
+const after = await gateway("恢复授权", [mine]);
+assert(!after.includes("拒绝的请求"));
+if (helper) {
+  const front = await send("<@SELF_OPENID> 放到 Word 里面发回群里", {
+    mentions: [{ member_openid: "SELF_OPENID", bot: true }],
+  });
+  assert(front.includes("(@you)"));
+  const end = await send("你放到 Word 里 <@SELF_OPENID>", {
+    raw: { mentions: [{ id: "SELF_OPENID" }] },
+  });
+  assert(end.includes("(@you)"));
+  const duplicate = { messageId: "same-message" };
+  assert.equal(await send("delayed event", duplicate), null);
+  const upgraded = await send("delayed event", { ...duplicate, ...self });
+  assert.equal(upgraded.split("delayed event").length, 2);
+  assert.equal(await send("delayed event", { ...duplicate, ...self }), null);
+  assert.equal(
+    await send("bot self target", {
+      senderIsBot: true,
+      mentions: [{ member_openid: "SELF_OPENID" }],
+    }),
+    null,
+  );
+}
 assert.equal(
   classify({ kind: "group", groupOpenid: "other", senderIsBot: true }, cfg),
   "pass",
@@ -288,12 +460,32 @@ if (cfg.handoff) {
   );
   const count = bot.getMiddlewares().length;
   bot.stop();
-  await bot.start();
+  await run;
+  await startOffline();
   assert.equal(bot.getMiddlewares().length, count);
   assert(
     (await send("继续修改 reply.csv", helper ? self : {})).includes(
       "reply.csv",
     ),
+  );
+  // Question answers are intercepted by the plugin before direct attachment capture.
+  const before = fs.readdirSync(cfg.handoff.dir, { recursive: true }).sort();
+  manager.questionChannel = { tryAnswer: () => true };
+  assert.equal(
+    await send("answer", {
+      ...self,
+      attachments: [
+        { filename: "private-answer.csv", url: "not-a-media-host" },
+      ],
+    }),
+    null,
+  );
+  delete manager.questionChannel;
+  const check = await send("check answer", self);
+  assert(!check.includes("private-answer.csv"));
+  assert.deepEqual(
+    fs.readdirSync(cfg.handoff.dir, { recursive: true }).sort(),
+    before,
   );
   if (process.env.TEST_MODE === "queue") {
     // Real concurrency middleware merges pure attachments away. Keep the file before that point.
@@ -364,8 +556,10 @@ if (cfg.handoff) {
     }
   }
   remote.close();
-  bot.stop();
 }
+bot.stop();
+await run;
+assert.equal(bot.sendMedia, originalSend);
 console.log(
   role,
   process.env.TEST_MODE ?? "interrupt",

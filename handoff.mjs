@@ -225,7 +225,7 @@ export async function openHandoff(
       throw Error("QCue: unsafe storage path");
   };
   // Manifest is written last. Each object is a private directory, never trust stored paths.
-  async function index(prune = false, reserve = 0) {
+  async function index(prune = false) {
     await sameRoot();
     const found = [];
     const entries = await fs.readdir(dir, { withFileTypes: true });
@@ -239,8 +239,7 @@ export async function openHandoff(
         continue;
       const sub = join(dir, en.name);
       if (en.name.startsWith("partial-")) {
-        if (prune && !reserve)
-          await fs.rm(sub, { recursive: true, force: true });
+        if (prune) await fs.rm(sub, { recursive: true, force: true });
         continue;
       }
       try {
@@ -275,8 +274,8 @@ export async function openHandoff(
       }
     }
     found.sort((a, b) => b.time - a.time || b.sub.localeCompare(a.sub));
-    let used = reserve,
-      count = reserve ? 1 : 0;
+    let used = 0,
+      count = 0;
     const rows = [];
     for (const f of found) {
       if (now() - f.time >= ttl || used + f.bytes > quota || count >= 128) {
@@ -325,9 +324,10 @@ export async function openHandoff(
           mode: 0o600,
         });
         if (!(await permitted()) || closed || epoch !== generation) return;
-        await index(true, data.length);
-        if (!(await permitted()) || closed || epoch !== generation) return;
+        // Publish before eviction: a failed rename must not discard good files.
+        // Rank late downloads by message time alongside all other snapshots.
         await fs.rename(tmp, join(dir, "qc-" + id));
+        await index(true);
       } finally {
         await fs.rm(tmp, { recursive: true, force: true });
       }
@@ -416,17 +416,22 @@ export async function openHandoff(
       if (!data) return send.call(this, opts);
       const { localPath, ...rest } = opts;
       const result = await send.call(this, { ...rest, fileName, buffer: data });
-      if (result?.message)
-        await commit(
-          data,
-          name,
-          [result.message.id, result.message.msg_idx]
-            .filter(Boolean)
-            .map((id) => key(cfg, id)),
-          true,
-          epoch,
-          now(),
-        ).catch(() => console.warn("[qcue] sent-file snapshot failed"));
+      try {
+        const message = result?.message;
+        if (typeof message?.id === "string" && message.id.trim())
+          await commit(
+            data,
+            name,
+            [message.id, message.msg_idx]
+              .filter(Boolean)
+              .map((id) => key(cfg, id)),
+            true,
+            epoch,
+            now(),
+          );
+      } catch {
+        console.warn("[qcue] sent-file snapshot failed");
+      }
       return result;
     };
   }

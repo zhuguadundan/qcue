@@ -96,19 +96,55 @@ function session() {
     throw Error("QCue: failed to check session mapping");
   }
 }
-// The official access closure reads current access on every call. Reuse it only for
-// observations, which must stop before SDK commands/pairing and native history.
+// A run can end via stop(), external abort, transport completion or failure.
+function release(bot, holder) {
+  ++holder.generation;
+  holder.started = false;
+  const instance = holder.instance;
+  holder.instance = undefined;
+  bot.sendMedia = holder.sendMedia;
+  instance?.close();
+}
+// Track ownership across queued work: a new guard has a different private turn key.
 proto.use = function (...chain) {
   if (String(this.appId) === cfg.appId && !attached.has(this)) {
-    const holder = { generation: 0, sendMedia: this.sendMedia };
+    const holder = {
+      generation: 0,
+      sendMedia: this.sendMedia,
+      owners: new WeakMap(),
+    };
     attached.set(this, holder);
-    use.call(this, (ctx, next) =>
-      holder.instance
-        ? holder.instance.enter(ctx, next)
-        : ctx.stop("qcue:starting"),
-    );
+    use.call(this, (ctx, next) => {
+      if (!holder.instance) return ctx.stop("qcue:starting");
+      if (
+        ctx.message.kind === "group" &&
+        ctx.message.groupOpenid === cfg.groupId
+      )
+        holder.owners.set(ctx, holder.instance);
+      return holder.instance.enter(ctx, next);
+    });
   }
-  return use.apply(this, chain);
+  const holder = attached.get(this);
+  if (!holder || limited) return use.apply(this, chain);
+  // Direct attachments must pass the official mention, rate, command and answer gates.
+  // Insert at registration time, not by mutating the SDK's middleware array.
+  for (const fn of chain) {
+    use.call(this, fn);
+    const source = String(fn);
+    if (
+      source.includes("questionChannel.tryAnswer(") &&
+      source.includes("question-answer")
+    ) {
+      holder.captureCount = (holder.captureCount ?? 0) + 1;
+      use.call(this, (ctx, next) => {
+        const owner = holder.owners.get(ctx);
+        if (!owner) return next();
+        if (owner !== holder.instance) return ctx.stop("qcue:inactive");
+        return owner.capture(ctx, next);
+      });
+    }
+  }
+  return this;
 };
 proto.start = async function (...args) {
   if (String(this.appId) !== cfg.appId)
@@ -129,7 +165,16 @@ proto.start = async function (...args) {
         s.includes("groupMode")
       );
     });
-    const restricted = limited || checks.length !== 1;
+    const gates = chain.filter(
+      (fn) =>
+        String(fn).includes("mention-gate:") &&
+        String(fn).includes("effectiveRequireMention"),
+    );
+    const restricted =
+      limited ||
+      checks.length !== 1 ||
+      gates.length !== 1 ||
+      holder.captureCount !== 1;
     const permitted = async () => {
       if (restricted || turn !== holder.generation) return false;
       let ok = false;
@@ -151,29 +196,44 @@ proto.start = async function (...args) {
       return ok;
     };
     if (!holder.mounted) {
-      use.call(this, (ctx, next) =>
-        holder.instance
-          ? holder.instance.deliver(ctx, next)
-          : ctx.stop("qcue:inactive"),
-      );
+      use.call(this, (ctx, next) => {
+        const owner = holder.owners.get(ctx);
+        if (!owner) return next();
+        if (owner !== holder.instance) return ctx.stop("qcue:inactive");
+        return owner.deliver(ctx, next);
+      });
       const stop = this.stop;
       this.stop = function (...args) {
-        holder.generation++;
-        holder.started = false;
-        holder.instance?.close();
-        holder.instance = undefined;
-        this.sendMedia = holder.sendMedia;
+        release(this, holder);
         return stop.apply(this, args);
       };
       this.on("ready", (data) => {
         const id = data?.user?.id;
-        if (id && id !== cfg.peerId && !cfg.selfIds.includes(id))
+        if (valid(id) && id !== cfg.peerId && !cfg.selfIds.includes(id))
           cfg.selfIds.push(id);
       });
       holder.mounted = true;
     }
-    if (!restricted)
-      files = await openHandoff(cfg, { roots, permitted, session });
+    // Probe the installed static group policy once, with no message, history or SDK dedup side effects.
+    let explicitOnly = restricted;
+    if (!restricted && cfg.role === "main") {
+      const probe = {
+        bot: this,
+        message: { kind: "group", groupOpenid: cfg.groupId, content: "" },
+        state: {},
+        log: {},
+        stop() {},
+      };
+      await gates[0](probe, async () => {});
+      explicitOnly = probe.state.mention?.shouldAnswer !== true;
+    }
+    if (!restricted && turn === holder.generation) {
+      try {
+        files = await openHandoff(cfg, { roots, permitted, session });
+      } catch {
+        console.warn("[qcue] handoff unavailable; using text only");
+      }
+    }
     if (turn !== holder.generation) {
       files?.close();
       return;
@@ -185,6 +245,7 @@ proto.start = async function (...args) {
       files,
       checks[0],
       session,
+      explicitOnly,
     );
     files?.wrapSend(this);
     console.info(
@@ -196,13 +257,10 @@ proto.start = async function (...args) {
       files ? "files:on" : "files:off",
     );
     return await start.apply(this, args);
-  } catch (error) {
-    files?.close();
+  } finally {
     if (turn === holder.generation) {
-      holder.instance = undefined;
-      holder.started = false;
-      this.sendMedia = holder.sendMedia;
+      if (!holder.instance) files?.close();
+      release(this, holder);
     }
-    throw error;
   }
 };
